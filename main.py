@@ -213,7 +213,8 @@ def solve_all(numbers):
 
 def main():
     if os.path.isdir("/input") and os.listdir("/input"):
-        name = os.listdir("/input")[0]
+        # Sorted so the choice is deterministic if stray files appear.
+        name = sorted(os.listdir("/input"))[0]
         with open("/input/" + name, "rb") as handle:
             numbers = list(map(int, handle.read().split()))
         answers = solve_all(numbers)

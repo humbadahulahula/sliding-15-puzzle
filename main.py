@@ -1,18 +1,34 @@
-"""Sliding 15-puzzle: fewest moves for each board in the input file.
+"""Sliding 15-puzzle: fewest moves for each board.
 
-Method: A* search guided by additive pattern databases. The tiles are
-split into groups in five different partitions (PARTITIONS below). For
-each group a precomputed table in tables.txt gives, for every placement
-of that group's tiles plus the blank, the fewest moves of that group's
-tiles needed to bring them home (moves of other tiles cost nothing in
-that table). Summing the group values inside one partition therefore
-lower-bounds the moves still needed, and the heuristic is the maximum
-of the five partition sums. It never overestimates, so the first time
-A* reaches the solved board (or generates it) the move count is the
-fewest possible: the search has proven no shorter solution exists.
+Input / output
+--------------
+Primary interface (the benchmark harness): the boards are read from
+the only file in /input -- four lines of four numbers per board,
+0 is the blank, tiles are 1..15 in row-major order -- and the fewest
+moves solving each board are written, one number per line, to the
+matching file in /output (".in" replaced by ".out" in the name).
+
+Fallback: if /input does not exist, boards are read from stdin in the
+same whitespace-separated format (16 numbers per board) and answers
+are printed to stdout, one per line.  This makes the solver easy to
+try by hand without changing the harness behaviour.
+
+Method
+------
+A* search guided by additive pattern databases.  The tiles are split
+into groups in five different partitions (PARTITIONS below).  For each
+group, a precomputed table in tables.txt gives, for every placement
+of that group's tiles plus the blank, the fewest moves of that
+group's tiles needed to bring them home (moves of other tiles cost
+nothing in that table).  Summing the group values inside one
+partition therefore lower-bounds the moves still needed, and the
+heuristic is the maximum of the five partition sums.  It never
+overestimates, so the first time A* generates the solved board the
+move count is the fewest possible: the search has proven no shorter
+solution exists.
 
 tables.txt holds the twenty group tables concatenated in PARTITIONS
-order, LZMA-compressed and base85-encoded as text. A group of k tiles
+order, LZMA-compressed and base85-encoded as text.  A group of k tiles
 has 16**(k+1) entries, one byte each, indexed by the positions of its
 tiles in the order listed (four bits each) followed by the blank's
 position in the next four bits.
@@ -22,7 +38,9 @@ import base64
 import heapq
 import lzma
 import os
+import sys
 
+# Five ways to partition tiles 1..15 into groups of 4, 4, 4 and 3.
 PARTITIONS = [
     [(1, 2, 5, 6), (8, 11, 12, 15), (9, 10, 13, 14), (3, 4, 7)],
     [(3, 4, 7, 8), (5, 9, 10, 13), (11, 12, 14, 15), (1, 2, 6)],
@@ -31,8 +49,9 @@ PARTITIONS = [
     [(1, 5, 9, 10), (2, 3, 4, 6), (7, 8, 11, 12), (13, 14, 15)],
 ]
 
-# Neighbouring cells of each cell, as (target, bit shift of target,
-# multiplier that swaps the blank and target nibbles by XOR).
+# MOVES[blank] = neighbouring cells the blank can swap with, each as
+# (target cell, bit shift of the target nibble, multiplier that swaps
+# the blank and target nibbles of a packed board by XOR).
 MOVES = []
 for _blank in range(16):
     _row, _col = divmod(_blank, 4)
@@ -46,6 +65,7 @@ for _blank in range(16):
 
 
 def load_tables():
+    """Decode tables.txt into TABLES[partition][group] byte strings."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "tables.txt")
     with open(path, "rb") as handle:
@@ -108,86 +128,74 @@ def packed_codes(board):
     return codes
 
 
+def heuristic(tables, p0, p1, p2, p3, p4):
+    """Maximum partition sum for packed codes p0..p4 (admissible)."""
+    (t00, t01, t02, t03), (t10, t11, t12, t13), (t20, t21, t22, t23), \
+        (t30, t31, t32, t33), (t40, t41, t42, t43) = tables
+    best = (t00[p0 & 1048575] + t01[(p0 >> 20) & 1048575]
+            + t02[(p0 >> 40) & 1048575] + t03[p0 >> 60])
+    value = (t10[p1 & 1048575] + t11[(p1 >> 20) & 1048575]
+             + t12[(p1 >> 40) & 1048575] + t13[p1 >> 60])
+    if value > best:
+        best = value
+    value = (t20[p2 & 1048575] + t21[(p2 >> 20) & 1048575]
+             + t22[(p2 >> 40) & 1048575] + t23[p2 >> 60])
+    if value > best:
+        best = value
+    value = (t30[p3 & 1048575] + t31[(p3 >> 20) & 1048575]
+             + t32[(p3 >> 40) & 1048575] + t33[p3 >> 60])
+    if value > best:
+        best = value
+    value = (t40[p4 & 1048575] + t41[(p4 >> 20) & 1048575]
+             + t42[(p4 >> 40) & 1048575] + t43[p4 >> 60])
+    if value > best:
+        best = value
+    return best
+
+
 def solve(board):
     """Fewest moves that solve one board (a list of 16 ints).
 
-    The five partitions are unrolled (tables t<partition><group>,
-    packed codes p<partition>) because this loop runs for every board
-    the search generates; the heuristic is the maximum partition sum.
+    A* over boards packed as 16 nibbles in one int.  Heap entries are
+    (f, -g, board, blank, packed codes...); preferring larger g among
+    equal f reaches the goal sooner.  The five partitions stay
+    unrolled through heuristic() because it runs for every generated
+    board.
     """
-    (t00, t01, t02, t03), (t10, t11, t12, t13), (t20, t21, t22, t23), \
-        (t30, t31, t32, t33), (t40, t41, t42, t43) = TABLES
     blank = board.index(0)
     p0, p1, p2, p3, p4 = packed_codes(board)
-    h = (t00[p0 & 1048575] + t01[(p0 >> 20) & 1048575]
-         + t02[(p0 >> 40) & 1048575] + t03[p0 >> 60])
-    value = (t10[p1 & 1048575] + t11[(p1 >> 20) & 1048575]
-             + t12[(p1 >> 40) & 1048575] + t13[p1 >> 60])
-    if value > h:
-        h = value
-    value = (t20[p2 & 1048575] + t21[(p2 >> 20) & 1048575]
-             + t22[(p2 >> 40) & 1048575] + t23[p2 >> 60])
-    if value > h:
-        h = value
-    value = (t30[p3 & 1048575] + t31[(p3 >> 20) & 1048575]
-             + t32[(p3 >> 40) & 1048575] + t33[p3 >> 60])
-    if value > h:
-        h = value
-    value = (t40[p4 & 1048575] + t41[(p4 >> 20) & 1048575]
-             + t42[(p4 >> 40) & 1048575] + t43[p4 >> 60])
-    if value > h:
-        h = value
+    h = heuristic(TABLES, p0, p1, p2, p3, p4)
     if h == 0:
-        return 0
+        return 0  # already solved
     board_int = 0
     for index, tile in enumerate(board):
         board_int |= tile << (4 * index)
-    # Heap entries: (f, -g, board as nibble-packed int, blank, codes).
-    # Preferring larger g among equal f reaches the goal sooner.
     heap = [(h, 0, board_int, blank, p0, p1, p2, p3, p4)]
     best_g = {board_int: 0}
     push = heapq.heappush
     pop = heapq.heappop
     best_get = best_g.get
-    moves = MOVES
-    tile_k = TILE_K
     while heap:
         _f, neg_g, board_int, blank, p0, p1, p2, p3, p4 = pop(heap)
         g = -neg_g
         if best_get(board_int, -1) < g:
-            continue
+            continue  # stale heap entry, a shorter path is known
         next_g = g + 1
-        for target, shift, mult in moves[blank]:
+        for target, shift, mult in MOVES[blank]:
             tile = (board_int >> shift) & 15
             next_board = board_int ^ (tile * mult)
             if best_get(next_board, 999) <= next_g:
                 continue
             best_g[next_board] = next_g
+            # Update every packed group code for this swap at once.
             delta = blank ^ target
-            k0, k1, k2, k3, k4 = tile_k[tile]
+            k0, k1, k2, k3, k4 = TILE_K[tile]
             np0 = p0 ^ (delta * k0)
             np1 = p1 ^ (delta * k1)
             np2 = p2 ^ (delta * k2)
             np3 = p3 ^ (delta * k3)
             np4 = p4 ^ (delta * k4)
-            next_h = (t00[np0 & 1048575] + t01[(np0 >> 20) & 1048575]
-                      + t02[(np0 >> 40) & 1048575] + t03[np0 >> 60])
-            value = (t10[np1 & 1048575] + t11[(np1 >> 20) & 1048575]
-                     + t12[(np1 >> 40) & 1048575] + t13[np1 >> 60])
-            if value > next_h:
-                next_h = value
-            value = (t20[np2 & 1048575] + t21[(np2 >> 20) & 1048575]
-                     + t22[(np2 >> 40) & 1048575] + t23[np2 >> 60])
-            if value > next_h:
-                next_h = value
-            value = (t30[np3 & 1048575] + t31[(np3 >> 20) & 1048575]
-                     + t32[(np3 >> 40) & 1048575] + t33[np3 >> 60])
-            if value > next_h:
-                next_h = value
-            value = (t40[np4 & 1048575] + t41[(np4 >> 20) & 1048575]
-                     + t42[(np4 >> 40) & 1048575] + t43[np4 >> 60])
-            if value > next_h:
-                next_h = value
+            next_h = heuristic(TABLES, np0, np1, np2, np3, np4)
             if next_h == 0:
                 # Generated from the lowest-f node in the heap with
                 # h = 0, so no shorter solution can exist.
@@ -197,15 +205,26 @@ def solve(board):
     raise ValueError("unsolvable board")
 
 
+def solve_all(numbers):
+    """Answers for a flat list of board numbers, 16 per board."""
+    return [str(solve(numbers[start:start + 16]))
+            for start in range(0, len(numbers) - 15, 16)]
+
+
 def main():
-    name = os.listdir("/input")[0]
-    with open("/input/" + name, "rb") as handle:
-        numbers = list(map(int, handle.read().split()))
-    answers = []
-    for start in range(0, len(numbers), 16):
-        answers.append(str(solve(numbers[start:start + 16])))
-    with open("/output/" + name.replace(".in", ".out"), "w") as handle:
-        handle.write("\n".join(answers) + "\n")
+    if os.path.isdir("/input") and os.listdir("/input"):
+        name = os.listdir("/input")[0]
+        with open("/input/" + name, "rb") as handle:
+            numbers = list(map(int, handle.read().split()))
+        answers = solve_all(numbers)
+        os.makedirs("/output", exist_ok=True)
+        with open("/output/" + name.replace(".in", ".out"), "w") as handle:
+            handle.write("\n".join(answers) + "\n")
+    else:
+        # Stdin/stdout fallback for manual testing.
+        numbers = list(map(int, sys.stdin.buffer.read().split()))
+        if numbers:
+            sys.stdout.write("\n".join(solve_all(numbers)) + "\n")
 
 
 if __name__ == "__main__":
